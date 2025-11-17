@@ -1,0 +1,78 @@
+import os
+import sys
+from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+from stable_baselines3.common.callbacks import CheckpointCallback
+
+# Kök klasör
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENVS_DIR = os.path.join(BASE_DIR, "envs")
+
+# Python path'e envs ekle
+if ENVS_DIR not in sys.path:
+    sys.path.append(ENVS_DIR)
+
+from g1_env import G1WalkerEnv
+
+CHECKPOINT_DIR = os.path.join(BASE_DIR, "checkpoints")
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+os.makedirs(LOG_DIR, exist_ok=True)
+
+
+def make_env():
+    return lambda: G1WalkerEnv(render_mode=None)
+
+
+def linear_schedule(initial, final=1e-5):
+    def func(progress):
+        return progress * initial + (1 - progress) * final
+    return func
+
+
+def main():
+    print("=== TRAINING STARTED ===")
+
+    env = DummyVecEnv([make_env()])
+    env = VecNormalize(env, norm_obs=True, norm_reward=True)
+
+    callback = CheckpointCallback(
+        save_freq=100_000,
+        save_path=CHECKPOINT_DIR,
+        name_prefix="g1_model",
+        save_vecnormalize=True
+    )
+
+    model = PPO(
+        "MlpPolicy",
+        env,
+        learning_rate=linear_schedule(3e-4),
+        n_steps=4096,
+        batch_size=1024,
+        gamma=0.995,
+        gae_lambda=0.92,
+        ent_coef=0.0001,
+        vf_coef=0.6,
+        clip_range=0.2,
+        max_grad_norm=0.45,
+        device="cpu",
+        verbose=1,
+        tensorboard_log=LOG_DIR
+    )
+
+    TOTAL_STEPS = 20_000_000
+
+    model.learn(
+        total_timesteps=TOTAL_STEPS,
+        callback=callback,
+        reset_num_timesteps=True
+    )
+
+    model.save(os.path.join(CHECKPOINT_DIR, "g1_final_model"))
+    env.save(os.path.join(CHECKPOINT_DIR, "vec_normalize.pkl"))
+
+    print("=== TRAINING FINISHED ===")
+
+
+if __name__ == "__main__":
+    main()
