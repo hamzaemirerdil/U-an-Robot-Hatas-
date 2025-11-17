@@ -1,0 +1,186 @@
+import os
+import time
+import numpy as np
+import gymnasium as gym
+from gymnasium import spaces
+import pybullet as p
+import pybullet_data
+
+
+class G1WalkerEnv(gym.Env):
+    metadata = {"render_modes": ["human"], "render_fps": 60}
+
+    def __init__(self, render_mode=None):
+        super().__init__()
+
+        self.render_mode = render_mode
+        self.gui = render_mode == "human"
+        mode = p.GUI if self.gui else p.DIRECT
+        self.client = p.connect(mode)
+
+        # Physics setup
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        p.setGravity(0, 0, -9.81)
+        p.setTimeStep(1.0 / 500.0)
+
+        self.max_steps = 2500
+        self.current_step = 0
+
+        # Load robot
+        self._load_robot_and_joints()
+
+        n = len(self.joint_ids)
+        self.max_torque = 45.0
+
+        # Action: torque control
+        self.action_space = spaces.Box(
+            low=-1.0, high=1.0, shape=(n,), dtype=np.float32
+        )
+
+        # Observation dim: pos(3) + rpy(3) + linvel(3) + angvel(3) + joint_pos(n) + joint_vel(n)
+        obs_dim = 12 + 2 * n
+        self.observation_space = spaces.Box(
+            low=-np.inf, high=np.inf,
+            shape=(obs_dim,), dtype=np.float32
+        )
+
+    # ===============================================================
+    def _load_robot_and_joints(self):
+        p.resetSimulation()
+        p.loadURDF("plane.urdf")
+
+        urdf = r"C:\Users\emirh\Desktop\ros\unitree_ros-master\robots\g1_description\g1_29dof_rev_1_0.urdf"
+        if not os.path.exists(urdf):
+            raise FileNotFoundError("URDF bulunamadı: " + urdf)
+
+        # TEMP load → link min-Z ölç
+        temp_robot = p.loadURDF(urdf, [0, 0, 0])
+        zs = []
+
+        # base link z
+        base_pos, _ = p.getBasePositionAndOrientation(temp_robot)
+        zs.append(base_pos[2])
+
+        # tüm linkler
+        for j in range(p.getNumJoints(temp_robot)):
+            ls = p.getLinkState(temp_robot, j, computeForwardKinematics=True)
+            zs.append(ls[0][2])
+
+        p.removeBody(temp_robot)
+
+        # doğru z offset
+        min_z = min(zs)
+        z_offset = -min_z + 0.02  # hafif pay
+
+        # FINAL yükleme → ARTIK robot ilk seferde DOĞRU spawn olur
+        self.robot = p.loadURDF(urdf, [0, 0, z_offset])
+
+        # Joint list
+        self.joint_ids = []
+        self.joint_lower = []
+        self.joint_upper = []
+
+        for j in range(p.getNumJoints(self.robot)):
+            ji = p.getJointInfo(self.robot, j)
+            if ji[2] in [p.JOINT_REVOLUTE, p.JOINT_PRISMATIC]:
+                self.joint_ids.append(j)
+                self.joint_lower.append(ji[8])
+                self.joint_upper.append(ji[9])
+
+        self.joint_lower = np.array(self.joint_lower, dtype=np.float32)
+        self.joint_upper = np.array(self.joint_upper, dtype=np.float32)
+        self.nominal = 0.5 * (self.joint_lower + self.joint_upper)
+
+    # ===============================================================
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.current_step = 0
+
+        self._load_robot_and_joints()
+
+        # Nominal + küçük noise
+        for i, j in enumerate(self.joint_ids):
+            pos = self.nominal[i] + np.random.uniform(-0.05, 0.05)
+            p.resetJointState(self.robot, j, pos)
+
+        # PD stabilize (çok önemli!)
+        kp, kd = 0.5, 0.025
+        for _ in range(200):
+            for i, j in enumerate(self.joint_ids):
+                pos, vel = p.getJointState(self.robot, j)[0:2]
+                target = self.nominal[i]
+                torque = kp * (target - pos) - kd * vel
+                torque = np.clip(torque, -self.max_torque, self.max_torque)
+                p.setJointMotorControl2(self.robot, j, p.TORQUE_CONTROL, force=float(torque))
+            p.stepSimulation()
+
+        obs = self._get_obs()
+        return obs, {}
+
+    # ===============================================================
+    def step(self, action):
+        self.current_step += 1
+
+        torques = np.clip(action, -1, 1) * self.max_torque
+
+        for t, j in zip(torques, self.joint_ids):
+            p.setJointMotorControl2(self.robot, j, p.TORQUE_CONTROL, force=float(t))
+
+        p.stepSimulation()
+
+        if self.gui:
+            time.sleep(1 / 240)
+
+        obs = self._get_obs()
+        reward = self._reward()
+        terminated = self._terminated()
+        truncated = self.current_step >= self.max_steps
+
+        return obs, reward, terminated, truncated, {}
+
+    # ===============================================================
+    def _get_obs(self):
+        pos, orn = p.getBasePositionAndOrientation(self.robot)
+        rpy = p.getEulerFromQuaternion(orn)
+        lin, ang = p.getBaseVelocity(self.robot)
+        js = p.getJointStates(self.robot, self.joint_ids)
+
+        jpos = np.array([s[0] for s in js], dtype=np.float32)
+        jvel = np.array([s[1] for s in js], dtype=np.float32)
+
+        return np.concatenate([
+            np.array(pos),
+            np.array(rpy),
+            np.array(lin),
+            np.array(ang),
+            jpos,
+            jvel
+        ])
+
+    # ===============================================================
+    def _reward(self):
+        pos, orn = p.getBasePositionAndOrientation(self.robot)
+        roll, pitch, _ = p.getEulerFromQuaternion(orn)
+        lin, _ = p.getBaseVelocity(self.robot)
+
+        forward_vel = lin[0]
+        upright = np.exp(-4 * (roll**2 + pitch**2))
+        vel_reward = np.exp(-2 * (forward_vel - 1)**2)
+
+        return 3 * vel_reward + 2 * upright + 0.2
+
+    # ===============================================================
+    def _terminated(self):
+        pos, orn = p.getBasePositionAndOrientation(self.robot)
+        roll, pitch, _ = p.getEulerFromQuaternion(orn)
+
+        if pos[2] < 0.55:
+            return True
+        if abs(roll) > 1.2 or abs(pitch) > 1.2:
+            return True
+        return False
+
+    # ===============================================================
+    def close(self):
+        if p.isConnected(self.client):
+            p.disconnect(self.client)
